@@ -4,6 +4,11 @@ All notable changes to **Venice AI Conversation** are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [1.1.1-dev.6] - 2026-12-29
+
+### Fixed
+- **TTS retry:** A streaming speech HTTP 400 is retried without the streaming flag only when the API message names streaming or the error body could not be read. A readable 400 that does not mention streaming, such as `Invalid request parameters`, is now surfaced as the error instead of being sent a second time. Retrying an unreadable body once remains deliberate: the `streaming` flag is added by this integration, and a reply without audio is lost, so an unknown cause is worth one bounded second request. Reported in #73.
+
 ## [1.1.1-dev.5] - 2026-11-24
 
 ### Fixed

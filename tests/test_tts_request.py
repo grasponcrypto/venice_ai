@@ -156,10 +156,21 @@ def test_unreadable_audio_400_can_be_retried_without_streaming() -> None:
     assert detail.startswith("HTTP 400")
     assert "unparseable body" in detail
     assert "\ufffd" not in detail
+    # Keeping one non-streaming retry for an unreadable body is deliberate;
+    # see _streaming_speech_should_retry for the reasoning.
     assert client._streaming_speech_should_retry(detail) is True
+    # A body that could not be read at all is reported as a bare HTTP 400.
+    assert client._streaming_speech_should_retry("HTTP 400") is True
     assert client._streaming_speech_should_retry(
         "streaming is not supported for this model"
-    )
+    ) is True
+
+
+def test_readable_non_streaming_400_is_not_retried() -> None:
+    body = b'{"error":"Invalid request parameters"}'
+    detail = client._speech_error_detail(body, "application/json", 400)
+    assert detail == "HTTP 400 Invalid request parameters"
+    assert client._streaming_speech_should_retry(detail) is False
 
 
 def test_speech_error_detail_redacts_echoed_input() -> None:
@@ -264,6 +275,75 @@ async def test_speech_validation_400_is_exposed_and_not_retried() -> None:
     assert len(bodies) == 1
     assert json.loads(bodies[0]["body"])["streaming"] is True
     assert "Invalid voice for model" in str(caught.value)
+
+
+async def test_readable_non_streaming_400_is_not_retried_over_http() -> None:
+    import json
+
+    import httpx
+    import pytest
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append({"url": str(request.url), "body": request.read().decode()})
+        return httpx.Response(
+            400,
+            content=b'{"error":"Invalid request parameters"}',
+            headers={"content-type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        venice = client.AsyncVeniceAIClient("key", http_client=http)
+        with pytest.raises(client.VeniceAIError) as caught:
+            _ = [
+                chunk
+                async for chunk in venice.speech.generate_streaming(
+                    "Done.",
+                    voice="bm_daniel",
+                    model="tts-kokoro",
+                    audio_output="mp3",
+                )
+            ]
+
+    assert len(bodies) == 1
+    assert json.loads(bodies[0]["body"])["streaming"] is True
+    assert "Invalid request parameters" in str(caught.value)
+
+
+async def test_unreadable_400_retries_once_without_the_streaming_flag() -> None:
+    import httpx
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = request.read().decode()
+        bodies.append({"url": str(request.url), "body": payload})
+        if '"streaming": true' in payload or '"streaming":true' in payload:
+            # An error body that cannot be read as a message (here bytes
+            # labelled audio/mpeg) leaves the cause unknown.
+            return httpx.Response(
+                400,
+                content=b"\xff\xfb\x90\x00" * 40,
+                headers={"content-type": "audio/mpeg"},
+            )
+        return httpx.Response(200, content=b"ID3audio")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        venice = client.AsyncVeniceAIClient("key", http_client=http)
+        chunks = [
+            chunk
+            async for chunk in venice.speech.generate_streaming(
+                "Done. The office light is off.",
+                voice="tara",
+                model="tts-orpheus",
+                audio_output="wav",
+            )
+        ]
+
+    assert chunks == [b"ID3audio"]
+    assert len(bodies) == 2
+    assert "streaming" not in bodies[1]["body"]
 
 
 async def test_streaming_uses_true_streaming_transport() -> None:
