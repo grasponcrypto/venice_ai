@@ -4,6 +4,14 @@ All notable changes to **Venice AI Conversation** are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [1.1.1-dev.8] - 2026-12-29
+
+### Fixed
+- **TTS playback through Assist:** When Assist stops reading a streaming reply early, the entity now closes the speech response immediately. The streaming generator that sits between Home Assistant and the HTTP response handed the inner stream to the garbage collector instead of closing it, so the connection stayed open until the collector ran. Reported in #75.
+
+### Added
+- **Assist speech path tests:** New tests drive the entry points Home Assistant's TTS component calls — the streaming request the pipeline makes, the voice list that decides the pipeline's default voice, the non-streaming fallback, and stopping playback after the first chunk — against a mocked speech endpoint, so playback after the 1.1.1-dev.4 speech changes is checked without a live instance. Reported in #75.
+
 ## [1.1.1-dev.7] - 2026-12-29
 
 ### Added
