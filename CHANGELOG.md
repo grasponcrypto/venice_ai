@@ -4,6 +4,11 @@ All notable changes to **Venice AI Conversation** are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [1.1.1-dev.7] - 2026-12-29
+
+### Added
+- **TTS stream cancellation tests:** Tests now stop reading a streaming speech response after the first chunk, once by closing the generator and once by cancelling the consuming task, and assert the underlying HTTP response is closed so the connection is not left open. Reported in #74.
+
 ## [1.1.1-dev.6] - 2026-12-29
 
 ### Fixed
