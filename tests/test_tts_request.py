@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import httpx
+import pytest
+
 from .conftest import load_component_module
 
 catalog = load_component_module("model_catalog")
@@ -401,3 +406,84 @@ async def test_speech_error_logs_do_not_include_echoed_input(caplog) -> None:
     assert spoken not in caplog.text
     assert spoken not in str(caught.value)
     assert "[redacted]" in caplog.text
+
+
+class _TrackingAudioStream(httpx.AsyncByteStream):
+    """Streaming audio body that records whether the response was closed."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _HangingAudioStream(httpx.AsyncByteStream):
+    """Audio body that yields once and then stalls, like a paused stream."""
+
+    def __init__(self, first_chunk: bytes) -> None:
+        self._first_chunk = first_chunk
+        self.closed = False
+        self.waiting = asyncio.Event()
+
+    async def __aiter__(self):
+        yield self._first_chunk
+        self.waiting.set()
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _audio_handler(stream: httpx.AsyncByteStream):
+    """Return a MockTransport handler that serves ``stream`` as audio."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=stream)
+
+    return handler
+
+
+async def test_closing_a_tts_stream_early_closes_the_response() -> None:
+    stream = _TrackingAudioStream([b"first", b"second", b"third"])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_audio_handler(stream))
+    ) as http:
+        venice = client.AsyncVeniceAIClient("key", http_client=http)
+        generator = venice.speech.generate_streaming("Done.")
+        assert await anext(generator) == b"first"
+        assert stream.closed is False
+        # Assist can stop playback after the first chunk; closing the
+        # generator must release the still-open response.
+        await generator.aclose()
+
+    assert stream.closed is True
+
+
+async def test_cancelling_a_tts_stream_consumer_closes_the_response() -> None:
+    stream = _HangingAudioStream(b"first")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_audio_handler(stream))
+    ) as http:
+        venice = client.AsyncVeniceAIClient("key", http_client=http)
+        received: list[bytes] = []
+
+        async def consume() -> None:
+            async for chunk in venice.speech.generate_streaming("Done."):
+                received.append(chunk)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(stream.waiting.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert received == [b"first"]
+    assert stream.closed is True
