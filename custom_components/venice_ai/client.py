@@ -499,6 +499,9 @@ class Models:
 SPEECH_ERROR_FIELD_LIMIT = 200
 SPEECH_ERROR_BODY_LIMIT = 500
 _SPEECH_REDACTION_MIN_INPUT = 4
+# Marker `_speech_error_detail` uses when the body could not be parsed. The
+# retry decision reads this same marker, so the two cannot drift apart.
+_SPEECH_BODY_UNREADABLE_MARKER = "unparseable body"
 
 
 def _decode_speech_body(raw: bytes | None) -> str:
@@ -598,7 +601,10 @@ def _speech_error_detail(
         return f"HTTP {status}"
     fields = _parse_speech_error_fields(text)
     if fields is None:
-        return f"HTTP {status} (unparseable body, {content_type or 'no content-type'})"
+        return (
+            f"HTTP {status} ({_SPEECH_BODY_UNREADABLE_MARKER}, "
+            f"{content_type or 'no content-type'})"
+        )
 
     processed = [
         _cap_speech_field(_redact_speech_input(value, input_text)) if value else None
@@ -613,22 +619,52 @@ def _speech_error_detail(
     if error_type:
         parts.append(f"type={error_type}")
     if not parts:
-        return f"HTTP {status} (unparseable body, {content_type or 'no content-type'})"
+        return (
+            f"HTTP {status} ({_SPEECH_BODY_UNREADABLE_MARKER}, "
+            f"{content_type or 'no content-type'})"
+        )
     return f"HTTP {status} " + " ".join(parts)
 
 
+def _speech_body_unreadable(detail: str) -> bool:
+    """Return True when a speech 400 detail carries no readable API message.
+
+    ``_speech_error_detail`` reports a body it could not parse as
+    ``HTTP <status> (unparseable body, <content-type>)``, and both
+    ``_speech_error_detail`` and ``_read_speech_error`` report an empty or
+    unreadable body as a bare ``HTTP <status>``.
+    """
+    lowered = detail.lower()
+    return (
+        lowered == "http 400"
+        or _SPEECH_BODY_UNREADABLE_MARKER in lowered
+    )
+
+
 def _streaming_speech_should_retry(detail: str) -> bool:
-    """Return True when a streaming 400 should be retried as one audio file."""
+    """Return True when a streaming 400 should be retried as one audio file.
+
+    Only two 400 responses are retried, each at most once through the
+    non-streaming ``Speech.generate`` path:
+
+    * The API's message names streaming. Some models reject the ``streaming``
+      flag that this integration adds, and the same request without it works.
+    * The body could not be read or parsed, so there is no message to judge.
+      Retrying here is deliberate: ``streaming: true`` is added by this
+      integration rather than by the user, an unreadable rejection is most
+      likely about that flag, and a spoken reply is lost outright when Assist
+      has no audio to play. The cost is one extra request when the real cause
+      was something else; the retry itself is bounded and its failure is
+      logged and surfaced.
+
+    Any other readable rejection (voice, format, input length, speed, or any
+    validation error that does not mention streaming) is surfaced as it is
+    instead of being sent a second time.
+    """
     lowered = detail.lower()
     if "streaming" in lowered:
         return True
-    # The body was not a useful API message. Voice/format failures name
-    # themselves; those must not be retried as if streaming were the cause.
-    if lowered.startswith("http 400") and not any(
-        token in lowered for token in ("voice", "format", "input", "model", "speed")
-    ):
-        return True
-    return False
+    return _speech_body_unreadable(detail)
 
 
 async def _read_speech_error(
