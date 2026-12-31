@@ -31,7 +31,7 @@ from homeassistant.helpers.template import Template
 from voluptuous_openapi import convert as voluptuous_convert
 
 from .client import RateLimitError, VeniceAIError
-from .venice_api import ChatParameters, VeniceConversationService
+from .venice_api import ChatParameters, StreamingChatResult, VeniceConversationService
 from .const import (
     CONF_CHAT_MODEL,
     CONF_MAX_TOKENS,
@@ -614,6 +614,31 @@ def _trim_chat_log(chat_log: ChatLog) -> None:
     chat_log.content.extend(trimmed)
 
 
+def _chat_log_supports_delta_stream(chat_log: ChatLog) -> bool:
+    """Return True when the chat log exposes the delta streaming API.
+
+    Older Home Assistant builds lack ``async_add_delta_content_stream``; on
+    those the conversation entity falls back to the accumulated path (issue #90).
+    """
+    return callable(getattr(chat_log, "async_add_delta_content_stream", None))
+
+
+def _append_assistant_content(chat_log: ChatLog, content: AssistantContent) -> None:
+    """Append a final assistant message to the chat log across HA versions.
+
+    Newer chat logs expose ``async_add_assistant_content_without_tools``, the
+    modern replacement for mutating ``content`` directly; the oldest builds
+    only allow appending straight to the list.
+    """
+    add_without_tools = getattr(
+        chat_log, "async_add_assistant_content_without_tools", None
+    )
+    if callable(add_without_tools):
+        add_without_tools(content)
+    else:
+        chat_log.content.append(content)
+
+
 class VeniceAIConversationEntity(ConversationEntity):
     """Venice AI conversation entity.
 
@@ -621,6 +646,11 @@ class VeniceAIConversationEntity(ConversationEntity):
     Do not register a config-entry update listener: the options flow reloads
     the entry itself, and a listener alongside that raises ``ValueError``.
     """
+
+    # issue #90: advertise streaming so Assist can display/speak delta deltas
+    # as they arrive. Text deltas always stream through the chat-log delta API
+    # below; tool-call turns keep the existing accumulate + dispatch path.
+    _attr_supports_streaming = True
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the entity."""
@@ -786,6 +816,9 @@ class VeniceAIConversationEntity(ConversationEntity):
 
         assistant_response_content = None
         text_content = ""
+        # issue #90: the AssistantContent the delta stream placed in the chat log
+        # (None when the reply took the accumulated path and must be appended).
+        streamed_assistant_content = None
 
         try:
             _trim_chat_log(chat_log)
@@ -850,11 +883,35 @@ class VeniceAIConversationEntity(ConversationEntity):
                 _iter_start = time.monotonic()
 
                 if stream_response:
-                    stream_result = await self._service.chat_stream(
-                        messages, chat_params
-                    )
-                    response_data = stream_result.as_response()
+                    # issue #90: when the chat log exposes the delta API and
+                    # thinking isn't stripped (streamed content can't be
+                    # post-processed), feed text deltas into the chat log in
+                    # real time so Assist can speak the reply before the model
+                    # finishes. Tool-call turns emit tool_calls with empty text
+                    # content, so they stream nothing and fall through to the
+                    # existing accumulate + dispatch path unchanged.
+                    if (
+                        not strip_thinking
+                        and _chat_log_supports_delta_stream(chat_log)
+                    ):
+                        stream_result = StreamingChatResult()
+                        delta_stream = self._service.chat_stream_deltas(
+                            messages, chat_params, stream_result
+                        )
+                        streamed_assistant_content = None
+                        async for content in chat_log.async_add_delta_content_stream(
+                            DOMAIN, delta_stream
+                        ):
+                            streamed_assistant_content = content
+                        response_data = stream_result.as_response()
+                    else:
+                        streamed_assistant_content = None
+                        stream_result = await self._service.chat_stream(
+                            messages, chat_params
+                        )
+                        response_data = stream_result.as_response()
                 else:
+                    streamed_assistant_content = None
                     stream_result = None
                     response_data = await self._service.chat(messages, chat_params)
 
@@ -1241,9 +1298,13 @@ class VeniceAIConversationEntity(ConversationEntity):
             )
 
         # Persist the final assistant turn so subsequent calls see the full history.
-        chat_log.content.append(
-            AssistantContent(agent_id=DOMAIN, content=assistant_response_content)
-        )
+        # issue #90: the delta stream already placed this message in the chat log,
+        # so only append it here when the reply took a non-streamed path.
+        if streamed_assistant_content is None:
+            _append_assistant_content(
+                chat_log,
+                AssistantContent(agent_id=DOMAIN, content=assistant_response_content),
+            )
         _trim_chat_log(chat_log)
 
         # Build response. LOW-3: surface the active conversation id in the

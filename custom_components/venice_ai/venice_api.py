@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from .client import AsyncVeniceAIClient, chat_completion_payload
 
@@ -404,6 +404,112 @@ class VeniceConversationService:
             _raw[:1000] if len(_raw) > 1000 else _raw,
         )
         return result
+
+    async def chat_stream_deltas(
+        self,
+        messages: list[dict[str, Any]],
+        params: ChatParameters,
+        result: StreamingChatResult,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Stream text-delta dicts for a chat completion into a chat log (issue #90).
+
+        This is the delta-tap counterpart to :meth:`chat_stream`. Instead of
+        accumulating everything silently and returning it at the end, it yields
+        Home Assistant ``AssistantContentDeltaDict`` dicts in real time:
+        ``{"role": "assistant", "content": first_chunk}`` for the first text
+        chunk and ``{"content": chunk}`` for each subsequent chunk, so a chat
+        log consuming the stream through ``async_add_delta_content_stream`` can
+        display (and Assist can speak) the reply before the model finishes.
+
+        Tool-call fragments are accumulated into ``result`` and returned there,
+        never yielded: handing them to the chat-log delta API would make Home
+        Assistant execute them through its own tool dispatch, bypassing this
+        integration's tool handling. Callers inspect ``result.tool_calls`` after
+        the generator is exhausted to decide whether to run the tool loop.
+        """
+        import time as _time
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
+        _stream_open_t = _time.monotonic()
+        first_text = True
+
+        async with self._client.chat.create(
+            model=params.model,
+            messages=messages,
+            max_tokens=params.max_tokens,
+            temperature=params.temperature,
+            top_p=params.top_p,
+            tools=params.tools or None,
+            venice_parameters=params.venice_parameters,
+            response_format=params.response_format,
+            stream_options={"include_usage": True},
+        ) as stream:
+            async for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    result.usage = chunk.usage
+                for choice in chunk.choices:
+                    # The SDK may return choices as objects (with attributes) or
+                    # as dicts depending on the SDK version. Support both.
+                    if isinstance(choice, dict):
+                        raw_delta = choice.get("delta", {})
+                        finish_reason = choice.get("finish_reason")
+                    else:
+                        raw_delta = getattr(choice, "delta", None)
+                        finish_reason = getattr(choice, "finish_reason", None)
+
+                    if finish_reason:
+                        result.finish_reason = finish_reason
+
+                    # Normalise delta to a plain dict for uniform access.
+                    if raw_delta is None:
+                        continue
+                    if isinstance(raw_delta, dict):
+                        delta = raw_delta
+                    else:
+                        delta = getattr(raw_delta, "__dict__", None)
+                        if delta is None:
+                            try:
+                                delta = {
+                                    "content": getattr(raw_delta, "content", None),
+                                    "tool_calls": getattr(raw_delta, "tool_calls", None),
+                                }
+                            except Exception:
+                                continue
+
+                    content_piece = delta.get("content") if isinstance(delta, dict) else None
+                    if content_piece:
+                        if result.time_to_first_token is None:
+                            result.time_to_first_token = _time.monotonic() - _stream_open_t
+                        result.content += content_piece
+                        if first_text:
+                            yield {"role": "assistant", "content": content_piece}
+                            first_text = False
+                        else:
+                            yield {"content": content_piece}
+
+                    tool_calls_raw = delta.get("tool_calls") if isinstance(delta, dict) else None
+                    for tc in tool_calls_raw or []:
+                        if isinstance(tc, dict):
+                            _merge_tool_call_fragment(tool_calls_by_index, tc)
+                        else:
+                            # Object-style tool call fragment
+                            try:
+                                func = getattr(tc, "function", None)
+                                tc_dict = {
+                                    "index": getattr(tc, "index", 0),
+                                    "id": getattr(tc, "id", None),
+                                    "type": getattr(tc, "type", "function"),
+                                    "function": {
+                                        "name": getattr(func, "name", "") if func else "",
+                                        "arguments": getattr(func, "arguments", "") if func else "",
+                                    },
+                                }
+                                _merge_tool_call_fragment(tool_calls_by_index, tc_dict)
+                            except Exception as exc:
+                                _LOGGER.debug("Skipping malformed tool-call fragment: %s", exc)
+
+        result.tool_calls = [
+            tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
+        ]
 
 
 def _merge_tool_call_fragment(
